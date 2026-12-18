@@ -20,6 +20,18 @@ func SetFrpWebsocketPath(path string) {
 	FrpWebsocketPath = path
 }
 
+// onceCloseListener shares the underlying close result between Serve and Close.
+type onceCloseListener struct {
+	net.Listener
+	once sync.Once
+	err  error
+}
+
+func (l *onceCloseListener) Close() error {
+	l.once.Do(func() { l.err = l.Listener.Close() })
+	return l.err
+}
+
 type WebsocketListener struct {
 	ln       net.Listener
 	acceptCh chan net.Conn
@@ -30,11 +42,18 @@ type WebsocketListener struct {
 	closeOnce sync.Once
 }
 
-// NewWebsocketListener to handle websocket connections
-// ln: tcp listener for websocket connections
-func NewWebsocketListener(ln net.Listener) (wl *WebsocketListener) {
-	wl = &WebsocketListener{
-		ln:       ln,
+// NewWebsocketListener accepts WebSocket connections on ln and takes ownership of it.
+func NewWebsocketListener(ln net.Listener) *WebsocketListener {
+	wl := newUnstartedWebsocketListener(ln)
+	go func() {
+		_ = wl.server.Serve(wl.ln)
+	}()
+	return wl
+}
+
+func newUnstartedWebsocketListener(ln net.Listener) *WebsocketListener {
+	wl := &WebsocketListener{
+		ln:       &onceCloseListener{Listener: ln},
 		acceptCh: make(chan net.Conn),
 		done:     make(chan struct{}),
 	}
@@ -67,10 +86,7 @@ func NewWebsocketListener(ln net.Listener) (wl *WebsocketListener) {
 		ReadHeaderTimeout: 60 * time.Second,
 	}
 
-	go func() {
-		_ = wl.server.Serve(ln)
-	}()
-	return
+	return wl
 }
 
 func (p *WebsocketListener) Accept() (net.Conn, error) {
@@ -88,8 +104,16 @@ func (p *WebsocketListener) Accept() (net.Conn, error) {
 }
 
 func (p *WebsocketListener) Close() error {
-	p.closeOnce.Do(func() { close(p.done) })
-	return p.server.Close()
+	var err error
+	p.closeOnce.Do(func() {
+		close(p.done)
+		err = p.server.Close()
+		// Serve may not have registered the listener when the server closed.
+		if closeErr := p.ln.Close(); err == nil {
+			err = closeErr
+		}
+	})
+	return err
 }
 
 func (p *WebsocketListener) Addr() net.Addr {
