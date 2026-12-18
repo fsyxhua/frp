@@ -123,7 +123,8 @@ type ClientTransportConfig struct {
 	ProxyURL string `json:"proxyURL,omitempty"`
 	// PoolCount specifies the number of connections the client will make to
 	// the server in advance.
-	PoolCount int `json:"poolCount,omitempty"`
+	PoolCount    int `json:"poolCount,omitempty"`
+	poolCountSet bool
 	// TCPMux toggles TCP stream multiplexing. This allows multiple requests
 	// from a client to share a single TCP connection. If this value is true,
 	// the server must have TCP multiplexing enabled as well. By default, this
@@ -149,13 +150,21 @@ type ClientTransportConfig struct {
 	WebsocketPath string `json:"websocketPath,omitempty"`
 }
 
+// SetPoolCount 保留显式指定的连接池数量，包括禁用预建连接的 0。
+func (c *ClientTransportConfig) SetPoolCount(count int) {
+	c.PoolCount = count
+	c.poolCountSet = true
+}
+
 func (c *ClientTransportConfig) Complete() {
 	c.Protocol = util.EmptyOr(c.Protocol, "tcp")
 	c.WireProtocol = util.EmptyOr(c.WireProtocol, "v1")
 	c.DialServerTimeout = util.EmptyOr(c.DialServerTimeout, 10)
 	c.DialServerKeepAlive = util.EmptyOr(c.DialServerKeepAlive, 7200)
 	c.ProxyURL = util.EmptyOr(c.ProxyURL, os.Getenv("http_proxy"))
-	c.PoolCount = util.EmptyOr(c.PoolCount, 1)
+	if !c.poolCountSet {
+		c.PoolCount = util.EmptyOr(c.PoolCount, 1)
+	}
 	c.TCPMux = util.EmptyOr(c.TCPMux, new(true))
 	c.TCPMuxKeepaliveInterval = util.EmptyOr(c.TCPMuxKeepaliveInterval, 30)
 	if lo.FromPtr(c.TCPMux) {
