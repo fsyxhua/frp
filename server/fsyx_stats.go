@@ -1,8 +1,6 @@
 package server
 
-import (
-	"github.com/fatedier/frp/pkg/proto/wire"
-)
+import "github.com/fatedier/frp/pkg/proto/wire"
 
 // OnlineWireProtocolCounts 返回当前在线客户端按 Wire Protocol 版本的连接数。
 func (svr *Service) OnlineWireProtocolCounts() (v1, v2 int) {
