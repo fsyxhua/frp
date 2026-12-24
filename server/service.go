@@ -291,12 +291,15 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	}
 
 	// Listen for accepting connections from client using websocket protocol.
-	netpkg.SetFrpWebsocketPath(cfg.WebsocketPath)
-	websocketPrefix := []byte("GET " + cfg.WebsocketPath)
+	path := cfg.WebsocketPath
+	if path == "" {
+		path = netpkg.FrpWebsocketPath
+	}
+	websocketPrefix := []byte("GET " + path)
 	websocketLn := svr.muxer.Listen(0, uint32(len(websocketPrefix)), func(data []byte) bool {
 		return bytes.Equal(data, websocketPrefix)
 	})
-	svr.websocketListener = netpkg.NewWebsocketListener(websocketLn)
+	svr.websocketListener = netpkg.NewWebsocketListenerWithPath(websocketLn, path)
 
 	// Create http vhost muxer.
 	if cfg.VhostHTTPPort > 0 {

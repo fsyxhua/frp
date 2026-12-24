@@ -21,18 +21,23 @@ func DialHookCustomTLSHeadByte(enableTLS bool, disableCustomTLSHeadByte bool) li
 	}
 }
 
-func DialHookWebsocket(protocol string, host string, path string) libnet.AfterHookFunc {
+func DialHookWebsocket(protocol string, host string) libnet.AfterHookFunc {
+	return DialHookWebsocketWithPath(protocol, host, FrpWebsocketPath)
+}
+
+// DialHookWebsocketWithPath 为每次拨号独立选择主机与路径。
+func DialHookWebsocketWithPath(protocol, host, path string) libnet.AfterHookFunc {
+	if protocol != "wss" {
+		protocol = "ws"
+	}
+	if path == "" {
+		path = FrpWebsocketPath
+	}
 	return func(ctx context.Context, c net.Conn, addr string) (context.Context, net.Conn, error) {
-		if protocol != "wss" {
-			protocol = "ws"
+		if host != "" {
+			addr = host
 		}
-		if host == "" {
-			host = addr
-		}
-		if path == "" {
-			path = FrpWebsocketPath
-		}
-		addr = protocol + "://" + host + path
+		addr = protocol + "://" + addr + path
 		uri, err := url.Parse(addr)
 		if err != nil {
 			return nil, nil, err

@@ -16,4 +16,8 @@ func TestFSYXClientTransportCompletePreservesExplicitZeroPoolCount(t *testing.T)
 	configured.Complete()
 	configured.Complete()
 	require.Zero(t, configured.PoolCount)
+	configured.SetPoolCount(5)
+	configured.Complete()
+	require.Equal(t, 5, configured.PoolCount)
+	require.Equal(t, "/~!frp", defaults.WebsocketPath)
 }

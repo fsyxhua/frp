@@ -12,13 +12,7 @@ import (
 
 var ErrWebsocketListenerClosed = errors.New("websocket listener closed")
 
-var (
-	FrpWebsocketPath = "/~!frp"
-)
-
-func SetFrpWebsocketPath(path string) {
-	FrpWebsocketPath = path
-}
+const FrpWebsocketPath = "/~!frp"
 
 // onceCloseListener shares the underlying close result between Serve and Close.
 type onceCloseListener struct {
@@ -44,7 +38,15 @@ type WebsocketListener struct {
 
 // NewWebsocketListener accepts WebSocket connections on ln and takes ownership of it.
 func NewWebsocketListener(ln net.Listener) *WebsocketListener {
-	wl := newUnstartedWebsocketListener(ln)
+	return NewWebsocketListenerWithPath(ln, FrpWebsocketPath)
+}
+
+// NewWebsocketListenerWithPath 将路径绑定到当前监听实例。
+func NewWebsocketListenerWithPath(ln net.Listener, path string) *WebsocketListener {
+	if path == "" {
+		path = FrpWebsocketPath
+	}
+	wl := newWebsocketListenerForPath(ln, path)
 	go func() {
 		_ = wl.server.Serve(wl.ln)
 	}()
@@ -52,14 +54,17 @@ func NewWebsocketListener(ln net.Listener) *WebsocketListener {
 }
 
 func newUnstartedWebsocketListener(ln net.Listener) *WebsocketListener {
+	return newWebsocketListenerForPath(ln, FrpWebsocketPath)
+}
+
+func newWebsocketListenerForPath(ln net.Listener, path string) *WebsocketListener {
 	wl := &WebsocketListener{
 		ln:       &onceCloseListener{Listener: ln},
 		acceptCh: make(chan net.Conn),
 		done:     make(chan struct{}),
 	}
 
-	muxer := http.NewServeMux()
-	muxer.Handle(FrpWebsocketPath, websocket.Handler(func(c *websocket.Conn) {
+	handler := websocket.Handler(func(c *websocket.Conn) {
 		// The tunnel payload is a raw byte stream (yamux), not UTF-8 text.
 		// Send it as binary frames; otherwise RFC 6455-compliant intermediaries
 		// (e.g. API gateways/reverse proxies) UTF-8-validate the default text
@@ -78,11 +83,17 @@ func newUnstartedWebsocketListener(ln net.Listener) *WebsocketListener {
 			// the connection is owned by the caller of Accept.
 		}
 		<-notifyCh
-	}))
+	})
 
 	wl.server = &http.Server{
-		Addr:              ln.Addr().String(),
-		Handler:           muxer,
+		Addr: ln.Addr().String(),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.EscapedPath() != path {
+				http.NotFound(w, r)
+				return
+			}
+			handler.ServeHTTP(w, r)
+		}),
 		ReadHeaderTimeout: 60 * time.Second,
 	}
 
