@@ -17,6 +17,7 @@ package vhost
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -113,7 +114,15 @@ func TestNotFoundPageConcurrentUpdates(t *testing.T) {
 	for range 10 {
 		for _, content := range []string{second, first} {
 			require.NoError(t, os.WriteFile(path+".tmp", []byte(content), 0o600))
-			require.NoError(t, os.Rename(path+".tmp", path))
+			// Windows 不允许在 load 持有文件时替换它，仅串行化替换与缓存加载。
+			if runtime.GOOS == "windows" {
+				notFoundPageMu.Lock()
+			}
+			err := os.Rename(path+".tmp", path)
+			if runtime.GOOS == "windows" {
+				notFoundPageMu.Unlock()
+			}
+			require.NoError(t, err)
 			require.Equal(t, content, string(getNotFoundPageContent()))
 		}
 	}
