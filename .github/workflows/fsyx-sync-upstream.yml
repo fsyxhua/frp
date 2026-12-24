@@ -1,0 +1,94 @@
+name: FSYX 同步官方 dev
+on:
+  schedule:
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: fsyx-sync
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    if: github.repository == 'fsyxhua/frp' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      base: ${{ steps.sync.outputs.base }}
+      head: ${{ steps.sync.outputs.head }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - id: sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags https://github.com/fatedier/frp.git refs/heads/dev
+          head=$(git rev-parse FETCH_HEAD)
+          base=$(git rev-parse origin/dev)
+          if git show-ref --verify --quiet refs/remotes/origin/upstream; then
+            git merge-base --is-ancestor origin/upstream "$head" || {
+              echo "::error::官方分支历史发生分叉，已停止同步"
+              exit 1
+            }
+          fi
+          git push origin "$head:refs/heads/upstream"
+          if git merge-base --is-ancestor "$head" "$base"; then exit 0; fi
+          if ! git merge-tree --write-tree "$base" "$head" > "$RUNNER_TEMP/merge"; then
+            cat "$RUNNER_TEMP/merge"
+            title='[FSYX] 上游合并需人工检查'
+            issue=$(gh issue list --state open --json number,title --jq '.[] | select(.title == "[FSYX] 上游合并需人工检查") | .number' --limit 100)
+            if [[ -n "$issue" ]]; then
+              gh issue edit "$issue" --body-file "$RUNNER_TEMP/merge"
+            else
+              gh issue create --title "$title" --body-file "$RUNNER_TEMP/merge"
+            fi
+            exit 1
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: inspect
+    if: needs.inspect.outputs.head != ''
+    uses: ./.github/workflows/fsyx-test.yml
+    with:
+      base: ${{ needs.inspect.outputs.base }}
+      head: ${{ needs.inspect.outputs.head }}
+
+  propose:
+    needs: [inspect, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ needs.inspect.outputs.base }}
+          HEAD_SHA: ${{ needs.inspect.outputs.head }}
+        run: |
+          test "$(git rev-parse origin/dev)" = "$BASE_SHA"
+          test "$(git rev-parse origin/upstream)" = "$HEAD_SHA"
+          git push origin "$HEAD_SHA:refs/heads/sync/official-dev"
+          {
+            echo "已验证 $BASE_SHA + $HEAD_SHA。请使用合并提交，保留上游历史。"
+            echo
+            git log --oneline "$BASE_SHA..$HEAD_SHA"
+          } > "$RUNNER_TEMP/changes"
+          pr=$(gh pr list --base dev --head sync/official-dev --json number --jq '.[0].number // empty')
+          if [[ -z "$pr" ]]; then
+            gh pr create --base dev --head sync/official-dev --title '同步官方 FRP dev' --body-file "$RUNNER_TEMP/changes"
+          else
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -F "body=@$RUNNER_TEMP/changes"
+          fi

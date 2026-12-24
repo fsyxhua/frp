@@ -1,0 +1,54 @@
+name: FSYX 回归验证
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      base:
+        type: string
+      head:
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.base || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 验证指定的合并结果
+        if: inputs.head != ''
+        env:
+          HEAD_SHA: ${{ inputs.head }}
+        run: git -c user.name=CI -c user.email=ci@localhost merge --no-commit --no-ff "$HEAD_SHA"
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+      - run: make web-ci
+      - name: 检查自定义用例并执行竞态检测
+        run: |
+          go test -race -mod=readonly -count=1 -run '^TestFSYX' -v ./pkg/config/v1 ./server | tee "$RUNNER_TEMP/fsyx.log"
+          for name in ClientTransportCompletePreservesExplicitZeroPoolCount OnlineWireProtocolCounts WebsocketLogin; do
+            grep -F -- "--- PASS: TestFSYX$name (" "$RUNNER_TEMP/fsyx.log"
+          done
+        shell: bash
+      - name: 官方单元测试和双端构建
+        run: |
+          go test -mod=readonly ./assets/... ./cmd/... ./client/... ./server/... ./pkg/...
+          go build -mod=readonly ./cmd/frpc ./cmd/frps
+          bash -n build-push.sh
+          test -s dockerfiles/Dockerfile-for-frpc-build
+          test -s dockerfiles/Dockerfile-for-frps-build
