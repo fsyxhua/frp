@@ -15,13 +15,13 @@
 package visitor
 
 import (
+	"crypto/cipher"
 	"fmt"
-	"io"
 	"net"
 	"slices"
 	"sync"
 
-	libio "github.com/fatedier/golib/io"
+	libcrypto "github.com/fatedier/golib/crypto"
 
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/util"
@@ -30,6 +30,7 @@ import (
 type listenerBundle struct {
 	l          *netpkg.InternalListener
 	sk         string
+	encBlock   cipher.Block
 	allowUsers []string
 }
 
@@ -47,6 +48,11 @@ func NewManager() *Manager {
 }
 
 func (vm *Manager) Listen(name string, sk string, allowUsers []string) (*netpkg.InternalListener, error) {
+	block, err := libcrypto.NewBlock([]byte(sk))
+	if err != nil {
+		return nil, fmt.Errorf("derive visitor encryption block: %w", err)
+	}
+
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
 
@@ -58,6 +64,7 @@ func (vm *Manager) Listen(name string, sk string, allowUsers []string) (*netpkg.
 	vm.listeners[name] = &listenerBundle{
 		l:          l,
 		sk:         sk,
+		encBlock:   block,
 		allowUsers: allowUsers,
 	}
 	return l, nil
@@ -85,19 +92,18 @@ func (vm *Manager) NewConn(name string, conn net.Conn, timestamp int64, signKey 
 			return
 		}
 
-		var rwc io.ReadWriteCloser = conn
+		// On failure the service still needs the raw connection to send NewVisitorConnResp.
 		if useEncryption {
-			if rwc, err = libio.WithEncryption(rwc, []byte(l.sk)); err != nil {
-				err = fmt.Errorf("create encryption connection failed: %v", err)
+			if conn, err = netpkg.WithEncryptionBlockConn(conn, l.encBlock); err != nil {
+				err = fmt.Errorf("create encryption connection failed: %w", err)
 				return
 			}
 		}
 		if useCompression {
-			rwc = libio.WithCompression(rwc)
+			conn = netpkg.WithCompressionConn(conn)
 		}
-		visitorConn := netpkg.WrapReadWriteCloserToConn(rwc, conn)
-		err = l.l.PutConn(&wireProtocolConn{
-			Conn:           visitorConn,
+		err = l.l.TryPutConn(&wireProtocolConn{
+			Conn:           conn,
 			wireProtocol:   wireProtocol,
 			udpPacketCodec: udpPacketCodec,
 		})

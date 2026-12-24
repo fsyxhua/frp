@@ -16,9 +16,12 @@ package client
 
 import (
 	"context"
+	"crypto/cipher"
 	"net"
 	"sync/atomic"
 	"time"
+
+	libcrypto "github.com/fatedier/golib/crypto"
 
 	"github.com/fatedier/frp/client/proxy"
 	"github.com/fatedier/frp/client/visitor"
@@ -43,6 +46,8 @@ type SessionContext struct {
 	Conn *msg.Conn
 	// Auth runtime used for login, heartbeats, and encryption.
 	Auth *auth.ClientAuth
+	// Shared by wire v1 control and encrypted work connections.
+	EncryptionBlock cipher.Block
 	// Connector is used to create message connections to frps.
 	Connector MessageConnector
 	// Virtual net controller
@@ -81,6 +86,15 @@ type Control struct {
 }
 
 func NewControl(ctx context.Context, sessionCtx *SessionContext) (*Control, error) {
+	block := sessionCtx.EncryptionBlock
+	if block == nil {
+		var err error
+		block, err = libcrypto.NewBlock(sessionCtx.Auth.EncryptionKey())
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// new xlog instance
 	ctl := &Control{
 		ctx:        ctx,
@@ -97,7 +111,7 @@ func NewControl(ctx context.Context, sessionCtx *SessionContext) (*Control, erro
 	ctl.pm = proxy.NewManager(
 		ctl.ctx,
 		sessionCtx.Common,
-		sessionCtx.Auth.EncryptionKey(),
+		block,
 		ctl.msgTransporter,
 		sessionCtx.VnetController,
 		sessionCtx.UDPPacketCodec,
@@ -137,7 +151,11 @@ func (ctl *Control) handleReqWorkConn(_ msg.Message) {
 		workConn.Close()
 		return
 	}
-	if err = workConn.WriteMsg(m); err != nil {
+	timeout := time.Duration(ctl.sessionCtx.Common.Transport.DialServerTimeout) * time.Second
+	err = withWriteDeadline(workConn, timeout, func() error {
+		return workConn.WriteMsg(m)
+	})
+	if err != nil {
 		xl.Warnf("work connection write to server error: %v", err)
 		workConn.Close()
 		return

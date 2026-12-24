@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/cipher"
 	"fmt"
 	"net"
 	"strconv"
@@ -96,7 +97,7 @@ func NewWrapper(
 	ctx context.Context,
 	cfg v1.ProxyConfigurer,
 	clientCfg *v1.ClientCommonConfig,
-	encryptionKey []byte,
+	encryptionBlock cipher.Block,
 	eventHandler event.Handler,
 	msgTransporter transport.MessageTransporter,
 	vnetController *vnet.Controller,
@@ -129,7 +130,7 @@ func NewWrapper(
 		xl.Tracef("enable health check monitor")
 	}
 
-	pw.pxy = NewProxy(pw.ctx, pw.Cfg, clientCfg, encryptionKey, pw.msgTransporter, pw.vnetController, udpPacketCodec)
+	pw.pxy = newProxy(pw.ctx, pw.Cfg, clientCfg, nil, encryptionBlock, pw.msgTransporter, pw.vnetController, udpPacketCodec)
 	return pw
 }
 
@@ -271,7 +272,9 @@ func (pw *Wrapper) InWorkConn(workConn net.Conn, m *msg.StartWorkConn) {
 	running := pw.Phase == ProxyPhaseRunning
 	pw.mu.RUnlock()
 	if pxy != nil && running {
-		xl.Debugf("start a new work connection, localAddr: %s remoteAddr: %s", workConn.LocalAddr().String(), workConn.RemoteAddr().String())
+		if xl.IsDebugEnabled() {
+			xl.Debugf("start a new work connection, localAddr: %s remoteAddr: %s", workConn.LocalAddr().String(), workConn.RemoteAddr().String())
+		}
 		go pxy.InWorkConn(workConn, m)
 	} else {
 		workConn.Close()

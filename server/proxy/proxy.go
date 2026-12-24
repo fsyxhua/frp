@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/cipher"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	libcrypto "github.com/fatedier/golib/crypto"
 	libio "github.com/fatedier/golib/io"
 	"golang.org/x/time/rate"
 
@@ -82,24 +84,25 @@ type Proxy interface {
 }
 
 type BaseProxy struct {
-	name           string
-	rc             *controller.ResourceController
-	listeners      []net.Listener
-	usedPortsNum   int
-	poolCount      int
-	getWorkConnFn  GetWorkConnFn
-	serverCfg      *v1.ServerConfig
-	encryptionKey  []byte
-	limiter        *rate.Limiter
-	userInfo       plugin.UserInfo
-	loginMsg       *msg.Login
-	configurer     v1.ProxyConfigurer
-	wireProtocol   string
-	udpPacketCodec string
+	name            string
+	rc              *controller.ResourceController
+	listeners       []net.Listener
+	usedPortsNum    int
+	poolCount       int
+	getWorkConnFn   GetWorkConnFn
+	serverCfg       *v1.ServerConfig
+	encryptionBlock cipher.Block
+	limiter         *rate.Limiter
+	userInfo        plugin.UserInfo
+	loginMsg        *msg.Login
+	configurer      v1.ProxyConfigurer
+	wireProtocol    string
+	udpPacketCodec  string
 
-	mu  sync.RWMutex
-	xl  *xlog.Logger
-	ctx context.Context
+	mu              sync.RWMutex
+	xl              *xlog.Logger
+	ctx             context.Context
+	cancelUserConns context.CancelFunc
 }
 
 func (pxy *BaseProxy) GetName() string {
@@ -137,6 +140,9 @@ func (pxy *BaseProxy) GetConfigurer() v1.ProxyConfigurer {
 func (pxy *BaseProxy) Close() {
 	xl := xlog.FromContextSafe(pxy.ctx)
 	xl.Infof("proxy closing")
+	if pxy.cancelUserConns != nil {
+		pxy.cancelUserConns()
+	}
 	for _, l := range pxy.listeners {
 		l.Close()
 	}
@@ -153,8 +159,9 @@ func (pxy *BaseProxy) GetWorkConnFromPool(src, dst net.Addr) (workConn net.Conn,
 			xl.Warnf("failed to get work connection: %v", err)
 			return
 		}
-		xl.Debugf("get a new work connection: [%s]", pxyWorkConn.conn.RemoteAddr().String())
-		xl.Spawn().AppendPrefix(pxy.GetName())
+		if xl.IsDebugEnabled() {
+			xl.Debugf("get a new work connection: [%s]", pxyWorkConn.conn.RemoteAddr().String())
+		}
 
 		var (
 			srcAddr    string
@@ -231,6 +238,8 @@ func (pxy *BaseProxy) buildDomains(customDomains []string, subDomain string) []s
 // startCommonTCPListenersHandler start a goroutine handler for each listener.
 func (pxy *BaseProxy) startCommonTCPListenersHandler() {
 	xl := xlog.FromContextSafe(pxy.ctx)
+	ctx, cancel := context.WithCancel(pxy.ctx)
+	pxy.cancelUserConns = cancel
 	for _, listener := range pxy.listeners {
 		go func(l net.Listener) {
 			var tempDelay time.Duration // how long to sleep on accept failure
@@ -258,14 +267,31 @@ func (pxy *BaseProxy) startCommonTCPListenersHandler() {
 					return
 				}
 				xl.Infof("get a user connection [%s]", c.RemoteAddr().String())
-				go pxy.handleUserTCPConnection(c)
+				go pxy.handleUserTCPConnection(ctx, c)
 			}
 		}(listener)
 	}
 }
 
+// The server limits the uncompressed payload, above encryption and compression.
+func (pxy *BaseProxy) wrapWorkConn(conn net.Conn) (net.Conn, error) {
+	transport := pxy.configurer.GetBaseConfig().Transport
+	if transport.UseEncryption {
+		encrypted, err := netpkg.WithEncryptionBlockConn(conn, pxy.encryptionBlock)
+		if err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("create encryption stream error: %w", err)
+		}
+		conn = encrypted
+	}
+	if transport.UseCompression {
+		conn = netpkg.WithCompressionConn(conn)
+	}
+	return limit.NewConn(conn, pxy.GetLimiter()), nil
+}
+
 // HandleUserTCPConnection is used for incoming user TCP connections.
-func (pxy *BaseProxy) handleUserTCPConnection(userConn net.Conn) {
+func (pxy *BaseProxy) handleUserTCPConnection(ctx context.Context, userConn net.Conn) {
 	xl := xlog.FromContextSafe(pxy.Context())
 	defer userConn.Close()
 
@@ -278,7 +304,7 @@ func (pxy *BaseProxy) handleUserTCPConnection(userConn net.Conn) {
 		ProxyType:  cfg.Type,
 		RemoteAddr: userConn.RemoteAddr().String(),
 	}
-	_, err := rc.PluginManager.NewUserConn(content)
+	_, err := rc.PluginManager.NewUserConn(ctx, content)
 	if err != nil {
 		xl.Warnf("the user conn [%s] was rejected, err:%v", content.RemoteAddr, err)
 		return
@@ -289,30 +315,20 @@ func (pxy *BaseProxy) handleUserTCPConnection(userConn net.Conn) {
 	if err != nil {
 		return
 	}
-	defer workConn.Close()
 
-	var local io.ReadWriteCloser = workConn
 	xl.Tracef("handler user tcp connection, use_encryption: %t, use_compression: %t",
 		cfg.Transport.UseEncryption, cfg.Transport.UseCompression)
-	if cfg.Transport.UseEncryption {
-		local, err = libio.WithEncryption(local, pxy.encryptionKey)
-		if err != nil {
-			xl.Errorf("create encryption stream error: %v", err)
-			return
-		}
+	local, err := pxy.wrapWorkConn(workConn)
+	if err != nil {
+		xl.Errorf("wrap work connection: %v", err)
+		return
 	}
-	if cfg.Transport.UseCompression {
-		var recycleFn func()
-		local, recycleFn = libio.WithCompressionFromPool(local)
-		defer recycleFn()
-	}
+	defer local.Close()
 
-	if pxy.GetLimiter() != nil {
-		local = libio.WrapReadWriteCloser(limit.NewReader(local, pxy.GetLimiter()), limit.NewWriter(local, pxy.GetLimiter()), local.Close)
+	if xl.IsDebugEnabled() {
+		xl.Debugf("join connections, workConn(l[%s] r[%s]) userConn(l[%s] r[%s])", workConn.LocalAddr().String(),
+			workConn.RemoteAddr().String(), userConn.LocalAddr().String(), userConn.RemoteAddr().String())
 	}
-
-	xl.Debugf("join connections, workConn(l[%s] r[%s]) userConn(l[%s] r[%s])", workConn.LocalAddr().String(),
-		workConn.RemoteAddr().String(), userConn.LocalAddr().String(), userConn.RemoteAddr().String())
 
 	name := pxy.GetName()
 	proxyType := cfg.Type
@@ -523,6 +539,7 @@ type Options struct {
 	Configurer         v1.ProxyConfigurer
 	ServerCfg          *v1.ServerConfig
 	EncryptionKey      []byte
+	EncryptionBlock    cipher.Block
 	WireProtocol       string
 	UDPPacketCodec     string
 }
@@ -537,22 +554,30 @@ func NewProxy(ctx context.Context, options *Options) (pxy Proxy, err error) {
 		limiter = limit.NewBandwidthLimiter(limitBytes)
 	}
 
+	block := options.EncryptionBlock
+	if block == nil && configurer.GetBaseConfig().Transport.UseEncryption {
+		block, err = libcrypto.NewBlock(options.EncryptionKey)
+		if err != nil {
+			return nil, fmt.Errorf("derive proxy encryption block: %w", err)
+		}
+	}
+
 	basePxy := BaseProxy{
-		name:           configurer.GetBaseConfig().Name,
-		rc:             options.ResourceController,
-		listeners:      make([]net.Listener, 0),
-		poolCount:      options.PoolCount,
-		getWorkConnFn:  options.GetWorkConnFn,
-		serverCfg:      options.ServerCfg,
-		encryptionKey:  options.EncryptionKey,
-		limiter:        limiter,
-		xl:             xl,
-		ctx:            xlog.NewContext(ctx, xl),
-		userInfo:       options.UserInfo,
-		loginMsg:       options.LoginMsg,
-		configurer:     configurer,
-		wireProtocol:   options.WireProtocol,
-		udpPacketCodec: options.UDPPacketCodec,
+		name:            configurer.GetBaseConfig().Name,
+		rc:              options.ResourceController,
+		listeners:       make([]net.Listener, 0),
+		poolCount:       options.PoolCount,
+		getWorkConnFn:   options.GetWorkConnFn,
+		serverCfg:       options.ServerCfg,
+		encryptionBlock: block,
+		limiter:         limiter,
+		xl:              xl,
+		ctx:             xlog.NewContext(ctx, xl),
+		userInfo:        options.UserInfo,
+		loginMsg:        options.LoginMsg,
+		configurer:      configurer,
+		wireProtocol:    options.WireProtocol,
+		udpPacketCodec:  options.UDPPacketCodec,
 	}
 
 	factory := proxyFactoryRegistry[reflect.TypeOf(configurer)]

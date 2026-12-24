@@ -51,13 +51,23 @@ type MessageConnector interface {
 type messageConnector struct {
 	connector    Connector
 	wireProtocol string
+	writeTimeout time.Duration
 }
 
-func newMessageConnector(connector Connector, wireProtocol string) *messageConnector {
+func newMessageConnector(connector Connector, wireProtocol string, writeTimeout time.Duration) *messageConnector {
 	return &messageConnector{
 		connector:    connector,
 		wireProtocol: wireProtocol,
+		writeTimeout: writeTimeout,
 	}
+}
+
+func withWriteDeadline(conn net.Conn, timeout time.Duration, write func() error) error {
+	if timeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+		defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+	}
+	return write()
 }
 
 func (c *messageConnector) Connect() (*msg.Conn, error) {
@@ -65,9 +75,14 @@ func (c *messageConnector) Connect() (*msg.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = wire.WriteMagicIfV2(conn, c.wireProtocol); err != nil {
-		conn.Close()
-		return nil, err
+	if c.wireProtocol == wire.ProtocolV2 {
+		err = withWriteDeadline(conn, c.writeTimeout, func() error {
+			return wire.WriteMagic(conn)
+		})
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
 	}
 	return msg.NewConn(conn, msg.NewReadWriter(conn, c.wireProtocol)), nil
 }
@@ -90,14 +105,20 @@ type defaultConnectorImpl struct {
 	ctx context.Context
 	cfg *v1.ClientCommonConfig
 
+	tlsMu           sync.Mutex
+	cachedTLSConfig *tls.Config
+
 	muxSession *fmux.Session
 	closeOnce  sync.Once
 }
 
+func (c *defaultConnectorImpl) yamuxConfig() *fmux.Config {
+	interval := time.Duration(c.cfg.Transport.TCPMuxKeepaliveInterval) * time.Second
+	return netpkg.NewYamuxConfig(interval, xlog.NewTraceWriter(xlog.FromContextSafe(c.ctx)))
+}
+
 // Open establishes a shared yamux session when TCPMux is enabled.
 func (c *defaultConnectorImpl) Open() error {
-	xl := xlog.FromContextSafe(c.ctx)
-
 	if !lo.FromPtr(c.cfg.Transport.TCPMux) {
 		return nil
 	}
@@ -107,12 +128,7 @@ func (c *defaultConnectorImpl) Open() error {
 		return err
 	}
 
-	fmuxCfg := fmux.DefaultConfig()
-	fmuxCfg.KeepAliveInterval = time.Duration(c.cfg.Transport.TCPMuxKeepaliveInterval) * time.Second
-	// Use trace level for yamux logs
-	fmuxCfg.LogOutput = xlog.NewTraceWriter(xl)
-	fmuxCfg.MaxStreamWindowSize = 6 * 1024 * 1024
-	session, err := fmux.Client(conn, fmuxCfg)
+	session, err := fmux.Client(conn, c.yamuxConfig())
 	if err != nil {
 		conn.Close()
 		return err
@@ -134,30 +150,37 @@ func (c *defaultConnectorImpl) Connect() (net.Conn, error) {
 	return c.realConnect()
 }
 
+func (c *defaultConnectorImpl) tlsConfig() (*tls.Config, error) {
+	cfg := c.cfg.Transport.TLS
+	if !lo.FromPtr(cfg.Enable) && c.cfg.Transport.Protocol != "wss" {
+		return nil, nil
+	}
+
+	c.tlsMu.Lock()
+	defer c.tlsMu.Unlock()
+	if c.cachedTLSConfig != nil {
+		return c.cachedTLSConfig, nil
+	}
+
+	serverName := cfg.ServerName
+	if serverName == "" {
+		serverName = c.cfg.ServerAddr
+	}
+	config, err := transport.NewClientTLSConfigWithSystemCA(cfg.CertFile, cfg.KeyFile, cfg.TrustedCaFile, serverName, cfg.UseSystemCa)
+	if err != nil {
+		return nil, err
+	}
+	config.ClientSessionCache = tls.NewLRUClientSessionCache(64)
+	c.cachedTLSConfig = config
+	return config, nil
+}
+
 func (c *defaultConnectorImpl) realConnect() (net.Conn, error) {
 	xl := xlog.FromContextSafe(c.ctx)
-	var tlsConfig *tls.Config
-	var err error
-	tlsEnable := lo.FromPtr(c.cfg.Transport.TLS.Enable)
-	if c.cfg.Transport.Protocol == "wss" {
-		tlsEnable = true
-	}
-	if tlsEnable {
-		sn := c.cfg.Transport.TLS.ServerName
-		if sn == "" {
-			sn = c.cfg.ServerAddr
-		}
-
-		tlsConfig, err = transport.NewClientTLSConfigWithSystemCA(
-			c.cfg.Transport.TLS.CertFile,
-			c.cfg.Transport.TLS.KeyFile,
-			c.cfg.Transport.TLS.TrustedCaFile,
-			sn,
-			c.cfg.Transport.TLS.UseSystemCa)
-		if err != nil {
-			xl.Warnf("fail to build tls configuration, err: %v", err)
-			return nil, err
-		}
+	tlsConfig, err := c.tlsConfig()
+	if err != nil {
+		xl.Warnf("fail to build tls configuration, err: %v", err)
+		return nil, err
 	}
 
 	proxyType, addr, auth, err := libnet.ParseProxyURL(c.cfg.Transport.ProxyURL)
@@ -241,7 +264,13 @@ func (c *quicConnector) Open() error {
 	}
 	staleConn, staleTr := c.conn, c.transport
 	c.conn, c.transport = nil, nil
-	dialCtx, dialCancel := context.WithCancel(c.ctx)
+	var dialCtx context.Context
+	var dialCancel context.CancelFunc
+	if timeout := time.Duration(c.cfg.Transport.DialServerTimeout) * time.Second; timeout > 0 {
+		dialCtx, dialCancel = context.WithTimeout(c.ctx, timeout)
+	} else {
+		dialCtx, dialCancel = context.WithCancel(c.ctx)
+	}
 	if c.dialCancels == nil {
 		c.dialCancels = make(map[uint64]context.CancelFunc)
 	}
@@ -377,8 +406,14 @@ func (c *quicConnector) Connect() (net.Conn, error) {
 		return nil, net.ErrClosed
 	}
 
+	streamCtx := c.ctx
+	if timeout := time.Duration(c.cfg.Transport.DialServerTimeout) * time.Second; timeout > 0 {
+		var cancel context.CancelFunc
+		streamCtx, cancel = context.WithTimeout(c.ctx, timeout)
+		defer cancel()
+	}
 	// CloseWithError unblocks streams waiting for peer credit.
-	stream, err := conn.OpenStreamSync(context.Background())
+	stream, err := conn.OpenStreamSync(streamCtx)
 	if err != nil {
 		return nil, err
 	}

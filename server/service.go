@@ -17,6 +17,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -133,7 +134,8 @@ type Service struct {
 	sshTunnelGateway *ssh.Gateway
 
 	// Auth runtime and encryption materials
-	auth *auth.ServerAuth
+	auth     *auth.ServerAuth
+	encBlock cipher.Block
 
 	tlsConfig *tls.Config
 
@@ -161,6 +163,10 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	encBlock, err := crypto.NewBlock(authRuntime.EncryptionKey())
+	if err != nil {
+		return nil, fmt.Errorf("derive server encryption block: %w", err)
+	}
 
 	clientRegistry := registry.NewClientRegistry()
 	svr := &Service{
@@ -174,6 +180,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 		sshTunnelListener: netpkg.NewInternalListener(),
 		httpVhostRouter:   vhost.NewRouters(),
 		auth:              authRuntime,
+		encBlock:          encBlock,
 		tlsConfig:         tlsConfig,
 		cfg:               cfg,
 		ctx:               context.Background(),
@@ -306,6 +313,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			Addr:              address,
 			Handler:           rp,
 			ReadHeaderTimeout: 60 * time.Second,
+			IdleTimeout:       120 * time.Second,
 			Protocols:         protocols,
 		}
 		var l net.Listener
@@ -524,6 +532,9 @@ func (svr *Service) closeResources() {
 		// Close even if Serve has not registered its listener yet.
 		svr.httpVhostListener.Close()
 	}
+	if svr.rc != nil && svr.rc.HTTPReverseProxy != nil {
+		svr.rc.HTTPReverseProxy.Close()
+	}
 	if svr.sshTunnelGateway != nil {
 		svr.sshTunnelGateway.Close()
 	}
@@ -552,14 +563,14 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 			Login:         *m,
 			ClientAddress: conn.RemoteAddr().String(),
 		}
-		retContent, err := svr.pluginManager.Login(content)
+		retContent, err := svr.pluginManager.Login(svr.ctx, content)
 		var ctl *Control
 		if err == nil {
 			m = &retContent.Login
 			controlConn := acceptedConn.conn
 			if !internal {
 				var controlRW io.ReadWriter
-				controlRW, err = acceptedConn.newControlReadWriter(conn, svr.auth.EncryptionKey())
+				controlRW, err = acceptedConn.newControlReadWriter(conn, svr.auth.EncryptionKey(), svr.encBlock)
 				if err == nil {
 					controlConn = acceptedConn.messageConnFor(controlRW)
 				}
@@ -712,7 +723,7 @@ func (ac *acceptedConnection) messageConnFor(rw io.ReadWriter) *msg.Conn {
 	return msg.NewConn(ac.conn, msg.NewReadWriter(rw, ac.wireProtocol))
 }
 
-func (ac *acceptedConnection) newControlReadWriter(rw io.ReadWriter, key []byte) (io.ReadWriter, error) {
+func (ac *acceptedConnection) newControlReadWriter(rw io.ReadWriter, key []byte, block cipher.Block) (io.ReadWriter, error) {
 	if ac.wireProtocol == wire.ProtocolV2 {
 		if ac.cryptoContext == nil {
 			return nil, fmt.Errorf("missing v2 crypto negotiation")
@@ -725,7 +736,7 @@ func (ac *acceptedConnection) newControlReadWriter(rw io.ReadWriter, key []byte)
 			ac.cryptoContext.TranscriptHash,
 		)
 	}
-	return netpkg.NewCryptoReadWriter(rw, key)
+	return netpkg.NewCryptoReadWriterWithBlock(rw, block)
 }
 
 func (ac *acceptedConnection) readFirstV2Msg(conn net.Conn, wireConn *wire.Conn) (msg.Message, error) {
@@ -787,6 +798,11 @@ func (ac *acceptedConnection) handleClientHello(conn net.Conn, wireConn *wire.Co
 	return nil
 }
 
+func (svr *Service) yamuxConfig(ctx context.Context) *fmux.Config {
+	interval := time.Duration(svr.cfg.Transport.TCPMuxKeepaliveInterval) * time.Second
+	return netpkg.NewYamuxConfig(interval, xlog.NewTraceWriter(xlog.FromContextSafe(ctx)))
+}
+
 // HandleListener accepts connections from client and call handleConnection to handle them.
 // If internal is true, it means that this listener is used for internal communication like ssh tunnel gateway.
 // TODO(fatedier): Pass some parameters of listener/connection through context to avoid passing too many parameters.
@@ -822,12 +838,7 @@ func (svr *Service) HandleListener(l net.Listener, internal bool) {
 			}
 
 			if lo.FromPtr(svr.cfg.Transport.TCPMux) && !internal {
-				fmuxCfg := fmux.DefaultConfig()
-				fmuxCfg.KeepAliveInterval = time.Duration(svr.cfg.Transport.TCPMuxKeepaliveInterval) * time.Second
-				// Use trace level for yamux logs
-				fmuxCfg.LogOutput = xlog.NewTraceWriter(xlog.FromContextSafe(ctx))
-				fmuxCfg.MaxStreamWindowSize = 6 * 1024 * 1024
-				session, err := fmux.Server(frpConn, fmuxCfg)
+				session, err := fmux.Server(frpConn, svr.yamuxConfig(ctx))
 				if err != nil {
 					log.Warnf("failed to create mux connection: %v", err)
 					frpConn.Close()
@@ -885,7 +896,7 @@ func (svr *Service) HandleQUICListener(l *quic.Listener) {
 				// session is passed to handleConnection.
 				go svr.handleConnection(ctx, netpkg.QuicStreamToNetConn(stream, frpConn), false, nil, gate)
 			}
-		}(context.Background(), c)
+		}(c.Context(), c)
 	}
 }
 
@@ -922,8 +933,11 @@ func (svr *Service) RegisterControl(
 		return nil, fmt.Errorf("invalid run id: %w", err)
 	}
 
-	ctx := netpkg.NewContextFromConn(ctlConn)
-	xl := xlog.FromContextSafe(ctx)
+	ctx := svr.ctx
+	if ctx == nil {
+		ctx = netpkg.NewContextFromConn(ctlConn)
+	}
+	xl := netpkg.NewLogFromConn(ctlConn)
 	xl.AppendPrefix(loginMsg.RunID)
 	ctx = xlog.NewContext(ctx, xl)
 	xl.Infof("client login info: ip [%s] version [%s] hostname [%s] os [%s] arch [%s]",
@@ -939,17 +953,17 @@ func (svr *Service) RegisterControl(
 	}
 
 	ctl, err := NewControl(ctx, &SessionContext{
-		RC:             svr.rc,
-		PxyManager:     svr.pxyManager,
-		PluginManager:  svr.pluginManager,
-		AuthVerifier:   authVerifier,
-		EncryptionKey:  svr.auth.EncryptionKey(),
-		Conn:           ctlConn,
-		Session:        session,
-		LoginMsg:       loginMsg,
-		ServerCfg:      svr.cfg,
-		WireProtocol:   wireProtocol,
-		UDPPacketCodec: udpPacketCodec,
+		RC:              svr.rc,
+		PxyManager:      svr.pxyManager,
+		PluginManager:   svr.pluginManager,
+		AuthVerifier:    authVerifier,
+		EncryptionBlock: svr.encBlock,
+		Conn:            ctlConn,
+		Session:         session,
+		LoginMsg:        loginMsg,
+		ServerCfg:       svr.cfg,
+		WireProtocol:    wireProtocol,
+		UDPPacketCodec:  udpPacketCodec,
 	})
 	if err != nil {
 		xl.Warnf("create new controller error: %v", err)
@@ -1002,7 +1016,7 @@ func (svr *Service) RegisterWorkConn(
 		},
 		NewWorkConn: *newMsg,
 	}
-	retContent, err := svr.pluginManager.NewWorkConn(content)
+	retContent, err := svr.pluginManager.NewWorkConn(ctl.ctx, content)
 	if err == nil {
 		newMsg = &retContent.NewWorkConn
 		// Check auth.
