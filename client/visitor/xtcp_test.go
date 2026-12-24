@@ -18,15 +18,20 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	fmux "github.com/fatedier/yamux"
 	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
+	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/transport"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 )
 
 func TestXTCPVisitorYamuxConfig(t *testing.T) {
@@ -48,8 +53,10 @@ func listenXTCPUDP(t *testing.T) *net.UDPConn {
 
 type xtcpTestVisitor struct {
 	*XTCPVisitor
-	state *tunnelState
-	peer  *net.UDPAddr
+	state    *tunnelState
+	peer     *net.UDPAddr
+	socket   *net.UDPConn
+	listener *quic.Listener
 }
 
 func newXTCPTestVisitor(t *testing.T, protocol string) *xtcpTestVisitor {
@@ -62,11 +69,12 @@ func newXTCPTestVisitor(t *testing.T, protocol string) *xtcpTestVisitor {
 		startTunnelCh: make(chan struct{}, 1),
 	}
 	var state *tunnelState
+	var listener *quic.Listener
 	if protocol == "quic" {
 		tlsConfig, err := transport.NewServerTLSConfig("", "", "")
 		require.NoError(t, err)
 		tlsConfig.NextProtos = []string{"frp"}
-		listener, err := quic.Listen(socket, tlsConfig, &quic.Config{MaxIncomingStreams: 1})
+		listener, err = quic.Listen(socket, tlsConfig, &quic.Config{MaxIncomingStreams: 1})
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = listener.Close() })
 		qs := &QUICTunnelSession{}
@@ -76,7 +84,13 @@ func newXTCPTestVisitor(t *testing.T, protocol string) *xtcpTestVisitor {
 		sv.session, state = ks, &ks.tunnelState
 	}
 	t.Cleanup(sv.Close)
-	return &xtcpTestVisitor{sv, state, socket.LocalAddr().(*net.UDPAddr)}
+	return &xtcpTestVisitor{
+		XTCPVisitor: sv,
+		state:       state,
+		peer:        socket.LocalAddr().(*net.UDPAddr),
+		socket:      socket,
+		listener:    listener,
+	}
 }
 
 func (sv *xtcpTestVisitor) initTunnel(t *testing.T) tunnelHandle {
@@ -85,6 +99,19 @@ func (sv *xtcpTestVisitor) initTunnel(t *testing.T) tunnelHandle {
 	require.NotNil(t, sv.state.current)
 	require.False(t, sv.state.current.isClosed())
 	return sv.state.current
+}
+
+// Fail just the transport, leaving the UDP socket for the visitor to close.
+func failXTCPTransport(t *testing.T, h tunnelHandle) {
+	t.Helper()
+	switch h := h.(type) {
+	case *kcpTunnelHandle:
+		require.NoError(t, h.session.Close())
+		require.NoError(t, h.lConn.SetDeadline(time.Time{}))
+	case *quicTunnelHandle:
+		require.NoError(t, h.session.CloseWithError(1, "failed"))
+		require.NoError(t, h.listenConn.SetDeadline(time.Time{}))
+	}
 }
 
 func requireXTCPClosed(t *testing.T, h tunnelHandle) {
@@ -265,13 +292,7 @@ func TestXTCPTunnelLifecycle(t *testing.T) {
 			require.NoError(t, conn.Close())
 
 			for _, caller := range []context.Context{sv.ctx, ctx} {
-				// Fail the transport, leaving the UDP socket for the reset to close.
-				switch h := current.(type) {
-				case *kcpTunnelHandle:
-					require.NoError(t, h.session.Close())
-				case *quicTunnelHandle:
-					require.NoError(t, h.session.CloseWithError(1, "failed"))
-				}
+				failXTCPTransport(t, current)
 				_, err = sv.getTunnelConn(caller)
 				require.Error(t, err)
 				requireXTCPClosed(t, current)
@@ -286,6 +307,71 @@ func TestXTCPTunnelLifecycle(t *testing.T) {
 			require.ErrorIs(t, sv.session.Init(t.Context(), socket, sv.peer), net.ErrClosed)
 			require.ErrorIs(t, socket.SetDeadline(time.Time{}), net.ErrClosed)
 			require.Nil(t, sv.state.current)
+		})
+	}
+}
+
+func TestXTCPTunnelIsAlive(t *testing.T) {
+	for _, protocol := range []string{"kcp", "quic"} {
+		t.Run(protocol, func(t *testing.T) {
+			sv := newXTCPTestVisitor(t, protocol)
+			require.False(t, sv.session.IsAlive())
+			old := sv.initTunnel(t)
+			require.True(t, sv.session.IsAlive())
+
+			failXTCPTransport(t, old)
+			require.False(t, sv.session.IsAlive())
+			requireXTCPClosed(t, old)
+			require.Nil(t, sv.state.current)
+			require.False(t, sv.state.closed)
+
+			current := sv.initTunnel(t)
+			require.True(t, sv.session.IsAlive())
+			sv.session.Close()
+			require.False(t, sv.session.IsAlive())
+			requireXTCPClosed(t, current)
+		})
+	}
+}
+
+type xtcpCheckHandle struct {
+	tunnelHandle
+	beforeCheck func()
+}
+
+func (h *xtcpCheckHandle) isClosed() bool {
+	h.beforeCheck()
+	return h.tunnelHandle.isClosed()
+}
+
+func TestXTCPTunnelIsAliveDuringInit(t *testing.T) {
+	for _, protocol := range []string{"kcp", "quic"} {
+		t.Run(protocol, func(t *testing.T) {
+			sv := newXTCPTestVisitor(t, protocol)
+			old := sv.initTunnel(t)
+			checking := make(chan struct{})
+			ctx, resume := context.WithTimeout(t.Context(), 2*time.Second)
+			defer resume()
+			sv.state.current = &xtcpCheckHandle{old, func() {
+				close(checking)
+				<-ctx.Done()
+			}}
+			alive := make(chan bool, 1)
+			go func() { alive <- sv.session.IsAlive() }()
+			select {
+			case <-checking:
+			case <-ctx.Done():
+				t.Fatal("IsAlive did not check the old handle")
+			}
+
+			// Init replaces and closes the old handle while IsAlive is inspecting it.
+			current := sv.initTunnel(t)
+			require.NoError(t, ctx.Err(), "Init blocked on the health check")
+			resume()
+			require.True(t, <-alive)
+			requireXTCPClosed(t, old)
+			require.Same(t, current, sv.state.current)
+			require.True(t, sv.session.IsAlive())
 		})
 	}
 }
@@ -355,4 +441,377 @@ func TestXTCPNoTunnelSession(t *testing.T) {
 	_, err = sv.getTunnelConn(t.Context())
 	require.ErrorIs(t, err, ErrNoTunnelSession)
 	require.Empty(t, sv.startTunnelCh)
+}
+
+// Use the real session state with in-process streams on the synctest clock.
+type xtcpPipeSession struct {
+	tunnelState
+	t *testing.T
+}
+
+func (s *xtcpPipeSession) Init(ctx context.Context, _ *net.UDPConn, _ *net.UDPAddr) error {
+	return s.publish(ctx, &xtcpOpenHandle{func(context.Context) (net.Conn, error) {
+		conn, peer := net.Pipe()
+		s.t.Cleanup(func() { _ = peer.Close() })
+		return conn, nil
+	}})
+}
+
+type xtcpOpenHandle struct {
+	openConn func(context.Context) (net.Conn, error)
+}
+
+func (h *xtcpOpenHandle) open(ctx context.Context) (net.Conn, error) { return h.openConn(ctx) }
+func (*xtcpOpenHandle) isClosed() bool                               { return false }
+func (*xtcpOpenHandle) close()                                       {}
+
+func newXTCPOpenVisitor(t *testing.T) *XTCPVisitor {
+	ctx, cancel := context.WithCancel(t.Context())
+	sv := &XTCPVisitor{
+		BaseVisitor:   &BaseVisitor{ctx: ctx},
+		cancel:        cancel,
+		session:       &xtcpPipeSession{t: t},
+		startTunnelCh: make(chan struct{}),
+	}
+	t.Cleanup(sv.Close)
+	return sv
+}
+
+// Start n blocked opens and return a check that all finish without advancing time.
+func startXTCPOpens(ctx context.Context, t *testing.T, sv *XTCPVisitor, n int) func(error) {
+	t.Helper()
+	results := make(chan error, n)
+	for range n {
+		go func() {
+			conn, err := sv.openTunnel(ctx)
+			if err == nil {
+				err = conn.Close()
+			}
+			results <- err
+		}()
+	}
+	synctest.Wait()
+	require.Empty(t, results)
+	return func(wantErr error) {
+		t.Helper()
+		synctest.Wait()
+		require.Len(t, results, n)
+		for range n {
+			require.ErrorIs(t, <-results, wantErr)
+		}
+	}
+}
+
+func TestXTCPOpenTunnelBroadcast(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sv := newXTCPOpenVisitor(t)
+		ctx, cancel := context.WithTimeout(sv.ctx, 100*time.Millisecond)
+		defer cancel()
+		check := startXTCPOpens(ctx, t, sv, 8)
+		require.NoError(t, sv.session.Init(sv.ctx, nil, nil))
+		check(nil)
+	})
+}
+
+func TestXTCPOpenTunnelInitDuringMiss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sv := newXTCPOpenVisitor(t)
+		sv.session = rebuildOnMiss{sv.session, sync.OnceFunc(func() {
+			require.NoError(t, sv.session.Init(sv.ctx, nil, nil))
+		})}
+		start := time.Now()
+		conn, err := sv.openTunnel(sv.ctx)
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+		require.Zero(t, time.Since(start))
+	})
+}
+
+func TestXTCPOpenTunnelStaleHandle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sv := newXTCPOpenVisitor(t)
+		resume := make(chan struct{})
+		sv.session.(*xtcpPipeSession).current = &xtcpOpenHandle{func(context.Context) (net.Conn, error) {
+			<-resume
+			return nil, net.ErrClosed
+		}}
+		sv.startTunnelCh = make(chan struct{}, 1)
+		check := startXTCPOpens(sv.ctx, t, sv, 1)
+		require.NoError(t, sv.session.Init(sv.ctx, nil, nil))
+		close(resume)
+		check(nil)
+		require.Empty(t, sv.startTunnelCh)
+	})
+}
+
+func TestXTCPOpenTunnelRetry(t *testing.T) {
+	for _, phase := range []string{"before worker", "during cooldown"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attempts := make(xtcpPreCheckSender, 2)
+				sv := newXTCPOpenVisitor(t)
+				sv.clientCfg = &v1.ClientCommonConfig{}
+				sv.cfg = &v1.XTCPVisitorConfig{}
+				sv.helper = &visitorHelperImpl{msgTransporter: transport.NewMessageTransporter(attempts)}
+				if phase == "during cooldown" {
+					go sv.processTunnelStartEvents()
+					sv.startTunnelCh <- struct{}{}
+					time.Sleep(6 * time.Second) // PreCheck timed out at 5s.
+				}
+				check := startXTCPOpens(sv.ctx, t, sv, 1)
+				if phase == "before worker" {
+					go sv.processTunnelStartEvents()
+				}
+				synctest.Wait()
+				require.Len(t, attempts, 1)
+				first := <-attempts
+				time.Sleep(10*time.Second - time.Since(first))
+				synctest.Wait()
+				require.Len(t, attempts, 1)
+				require.Equal(t, 10*time.Second, (<-attempts).Sub(first))
+
+				// Supply the second attempt's session without doing real NAT traversal.
+				require.NoError(t, sv.session.Init(sv.ctx, nil, nil))
+				check(nil)
+			})
+		})
+	}
+}
+
+func TestXTCPOpenTunnelTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sv := newXTCPOpenVisitor(t)
+		start := time.Now()
+		_, err := sv.openTunnel(sv.ctx)
+		require.EqualError(t, err, "open tunnel timeout")
+		require.Equal(t, 20*time.Second, time.Since(start))
+
+		// A caller deadline during a healthy stream open leaves the handle intact.
+		sv.session.(*xtcpPipeSession).current = &xtcpOpenHandle{func(ctx context.Context) (net.Conn, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		ctx, cancel := context.WithTimeout(sv.ctx, 50*time.Millisecond)
+		defer cancel()
+		start = time.Now()
+		_, err = sv.openTunnel(ctx)
+		require.EqualError(t, err, "open tunnel timeout")
+		require.Equal(t, 50*time.Millisecond, time.Since(start))
+		require.True(t, sv.session.IsAlive())
+	})
+}
+
+func TestXTCPOpenTunnelCancel(t *testing.T) {
+	for _, mode := range []string{"caller", "visitor", "close", "close without cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sv := newXTCPOpenVisitor(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				check := startXTCPOpens(ctx, t, sv, 4)
+				wantErr := context.Canceled
+				switch mode {
+				case "caller":
+					cancel()
+				case "visitor":
+					sv.cancel()
+				case "close":
+					sv.Close()
+				case "close without cancel":
+					sv.cancel = nil
+					sv.Close()
+					wantErr = net.ErrClosed
+				}
+				check(wantErr)
+			})
+		})
+	}
+}
+
+// Run the worker on the synctest clock and require cancellation to finish
+// without advancing time, even if it is waiting on a channel or timer.
+func startXTCPWorker(t *testing.T, sv *XTCPVisitor, worker func()) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	sv.ctx = ctx
+	var done bool
+	go func() {
+		worker()
+		done = true
+	}()
+	synctest.Wait()
+	return func() {
+		t.Helper()
+		synctest.Wait()
+		require.False(t, done, "worker exited before cancellation")
+		cancel()
+		synctest.Wait()
+		require.True(t, done, "worker did not exit on cancellation")
+	}
+}
+
+func newXTCPKeepAliveVisitor(session TunnelSession) *XTCPVisitor {
+	return &XTCPVisitor{
+		BaseVisitor:   &BaseVisitor{},
+		cfg:           &v1.XTCPVisitorConfig{MinRetryInterval: 1},
+		session:       session,
+		startTunnelCh: make(chan struct{}, 1),
+		retryLimiter:  rate.NewLimiter(rate.Every(time.Hour), 1),
+	}
+}
+
+func TestXTCPKeepTunnelOpenHealthy(t *testing.T) {
+	for _, protocol := range []string{"kcp", "quic"} {
+		t.Run(protocol, func(t *testing.T) {
+			// Keep transport goroutines and real UDP I/O outside the fake clock.
+			sv := newXTCPTestVisitor(t, protocol)
+			h := sv.initTunnel(t)
+			checks := 0
+			sv.state.current = &xtcpCheckHandle{h, func() { checks++ }}
+			synctest.Test(t, func(t *testing.T) {
+				v := newXTCPKeepAliveVisitor(sv.session)
+				stop := startXTCPWorker(t, v, v.keepTunnelOpenWorker)
+				defer stop()
+				<-v.startTunnelCh // initial start
+				time.Sleep(3 * time.Second)
+				synctest.Wait()
+				require.Equal(t, 3, checks)
+				require.Empty(t, v.startTunnelCh)
+				require.Equal(t, 1.0, v.retryLimiter.Tokens())
+			})
+			sv.requireFirstStream(t)
+		})
+	}
+}
+
+// The first stream accepted by the peer must carry our marker. This catches
+// empty keepalive streams without depending on a negative accept timeout.
+func (sv *xtcpTestVisitor) requireFirstStream(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	conn, err := sv.session.OpenConn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write([]byte("data"))
+	require.NoError(t, err)
+
+	var peer net.Conn
+	if sv.listener != nil {
+		session, err := sv.listener.Accept(ctx)
+		require.NoError(t, err)
+		stream, err := session.AcceptStream(ctx)
+		require.NoError(t, err)
+		peer = netpkg.QuicStreamToNetConn(stream, session)
+	} else {
+		remote, err := netpkg.NewKCPConnFromUDP(sv.socket, false, conn.LocalAddr().String())
+		require.NoError(t, err)
+		session, err := fmux.Server(remote, newXTCPYamuxConfig())
+		require.NoError(t, err)
+		defer session.Close()
+		peer, err = session.AcceptStreamWithContext(ctx)
+		require.NoError(t, err)
+	}
+	defer peer.Close()
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
+	buf := make([]byte, 4)
+	_, err = io.ReadFull(peer, buf)
+	require.NoError(t, err)
+	require.Equal(t, "data", string(buf))
+}
+
+func TestXTCPKeepTunnelOpenDead(t *testing.T) {
+	for _, protocol := range []string{"kcp", "quic"} {
+		t.Run(protocol, func(t *testing.T) {
+			sv := newXTCPTestVisitor(t, protocol)
+			old := sv.initTunnel(t)
+			failXTCPTransport(t, old)
+			synctest.Test(t, func(t *testing.T) {
+				v := newXTCPKeepAliveVisitor(sv.session)
+				stop := startXTCPWorker(t, v, v.keepTunnelOpenWorker)
+				defer stop()
+				<-v.startTunnelCh
+				time.Sleep(time.Second)
+				synctest.Wait()
+				require.Len(t, v.startTunnelCh, 1)
+				require.Zero(t, v.retryLimiter.Tokens())
+			})
+			requireXTCPClosed(t, old)
+			require.Nil(t, sv.state.current)
+			sv.initTunnel(t)
+			require.True(t, sv.session.IsAlive())
+		})
+	}
+}
+
+func TestXTCPKeepTunnelOpenRetryLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sv := newXTCPKeepAliveVisitor(NewKCPTunnelSession())
+		stop := startXTCPWorker(t, sv, sv.keepTunnelOpenWorker)
+		defer stop()
+		<-sv.startTunnelCh
+		require.True(t, sv.retryLimiter.Allow()) // exhaust the burst
+
+		// The current miss requests a rebuild before Wait throttles later ticks.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.Len(t, sv.startTunnelCh, 1)
+		<-sv.startTunnelCh
+		time.Sleep(time.Hour - 2*time.Second)
+		synctest.Wait()
+		require.Empty(t, sv.startTunnelCh)
+
+		// Once the token is replenished, the next retry can run and wait again.
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.Len(t, sv.startTunnelCh, 1)
+		require.Negative(t, sv.retryLimiter.Tokens())
+	})
+}
+
+func TestXTCPKeepTunnelOpenNoReceiver(t *testing.T) {
+	for _, phase := range []string{"startup", "retry"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sv := newXTCPKeepAliveVisitor(NewKCPTunnelSession())
+				sv.startTunnelCh = make(chan struct{})
+				stop := startXTCPWorker(t, sv, sv.keepTunnelOpenWorker)
+				defer stop()
+				if phase == "retry" {
+					<-sv.startTunnelCh
+					time.Sleep(time.Second)
+					synctest.Wait()
+					require.Zero(t, sv.retryLimiter.Tokens())
+				}
+			})
+		})
+	}
+}
+
+type xtcpPreCheckSender chan time.Time
+
+func (s xtcpPreCheckSender) Send(msg.Message) error {
+	s <- time.Now()
+	return nil // let PreCheck time out after 5 seconds
+}
+
+func TestXTCPProcessTunnelStartEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := make(xtcpPreCheckSender)
+		sv := &XTCPVisitor{
+			BaseVisitor: &BaseVisitor{
+				clientCfg: &v1.ClientCommonConfig{},
+				helper:    &visitorHelperImpl{msgTransporter: transport.NewMessageTransporter(attempts)},
+			},
+			cfg:           &v1.XTCPVisitorConfig{},
+			startTunnelCh: make(chan struct{}),
+		}
+		stop := startXTCPWorker(t, sv, sv.processTunnelStartEvents)
+		defer stop()
+		sv.startTunnelCh <- struct{}{}
+		first := <-attempts
+		sv.startTunnelCh <- struct{}{}
+		require.Equal(t, 10*time.Second, (<-attempts).Sub(first))
+		time.Sleep(6 * time.Second) // one second into the second cooldown
+	})
 }

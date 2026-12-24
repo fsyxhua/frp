@@ -99,12 +99,22 @@ func (sv *XTCPVisitor) processTunnelStartEvents() {
 		case <-sv.ctx.Done():
 			return
 		case <-sv.startTunnelCh:
-			start := time.Now()
-			sv.makeNatHole()
-			duration := time.Since(start)
-			// avoid too frequently
-			if duration < 10*time.Second {
-				time.Sleep(10*time.Second - duration)
+		}
+
+		start := time.Now()
+		sv.makeNatHole()
+		if sv.ctx.Err() != nil {
+			return
+		}
+
+		// Space the start of consecutive attempts at least 10 seconds apart.
+		if remaining := 10*time.Second - time.Since(start); remaining > 0 {
+			timer := time.NewTimer(remaining)
+			select {
+			case <-sv.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
 			}
 		}
 	}
@@ -115,23 +125,28 @@ func (sv *XTCPVisitor) keepTunnelOpenWorker() {
 	ticker := time.NewTicker(time.Duration(sv.cfg.MinRetryInterval) * time.Second)
 	defer ticker.Stop()
 
-	sv.startTunnelCh <- struct{}{}
+	select {
+	case <-sv.ctx.Done():
+		return
+	case sv.startTunnelCh <- struct{}{}:
+	}
 	for {
 		select {
 		case <-sv.ctx.Done():
 			return
 		case <-ticker.C:
-			xl.Debugf("keepTunnelOpenWorker try to check tunnel...")
-			conn, err := sv.getTunnelConn(sv.ctx)
-			if err != nil {
-				xl.Warnf("keepTunnelOpenWorker get tunnel connection error: %v", err)
-				_ = sv.retryLimiter.Wait(sv.ctx)
-				continue
-			}
+		}
+		if sv.session.IsAlive() {
 			xl.Debugf("keepTunnelOpenWorker check success")
-			if conn != nil {
-				conn.Close()
-			}
+			continue
+		}
+		// Request a rebuild now, then throttle subsequent retries.
+		select {
+		case sv.startTunnelCh <- struct{}{}:
+		default:
+		}
+		if err := sv.retryLimiter.Wait(sv.ctx); err != nil {
+			return
 		}
 	}
 }
@@ -165,7 +180,7 @@ func (sv *XTCPVisitor) handleConn(userConn net.Conn) {
 	}
 	tunnelConn, err := sv.openTunnel(ctx)
 	if err != nil {
-		xl.Errorf("open tunnel error: %v", err)
+		xl.Warnf("open tunnel error: %v", err)
 		tunnelErr = err
 
 		// no fallback, just return
@@ -175,7 +190,7 @@ func (sv *XTCPVisitor) handleConn(userConn net.Conn) {
 
 		xl.Debugf("try to transfer connection to visitor: %s", sv.cfg.FallbackTo)
 		if err := sv.helper.TransferConn(sv.cfg.FallbackTo, userConn); err != nil {
-			xl.Errorf("transfer connection to visitor %s error: %v", sv.cfg.FallbackTo, err)
+			xl.Warnf("transfer connection to visitor %s error: %v", sv.cfg.FallbackTo, err)
 			return
 		}
 		isConnTransferred = true
@@ -184,7 +199,7 @@ func (sv *XTCPVisitor) handleConn(userConn net.Conn) {
 
 	muxConn, err := sv.wrapVisitorConn(tunnelConn, sv.cfg.GetBaseConfig())
 	if err != nil {
-		xl.Errorf("%v", err)
+		xl.Warnf("%v", err)
 		tunnelConn.Close()
 		tunnelErr = err
 		return
@@ -199,35 +214,50 @@ func (sv *XTCPVisitor) handleConn(userConn net.Conn) {
 }
 
 // openTunnel will open a tunnel connection to the target server.
-func (sv *XTCPVisitor) openTunnel(ctx context.Context) (conn net.Conn, err error) {
+func (sv *XTCPVisitor) openTunnel(ctx context.Context) (net.Conn, error) {
 	xl := xlog.FromContextSafe(sv.ctx)
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	timer := time.NewTimer(0)
-	defer timer.Stop()
-
-	for {
-		select {
-		case <-sv.ctx.Done():
-			return nil, sv.ctx.Err()
-		case <-ctx.Done():
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return nil, fmt.Errorf("open tunnel timeout")
-			}
-			return nil, ctx.Err()
-		case <-timer.C:
-			conn, err = sv.getTunnelConn(ctx)
-			if err != nil {
-				if !errors.Is(err, ErrNoTunnelSession) {
-					xl.Warnf("get tunnel connection error: %v", err)
-				}
-				timer.Reset(500 * time.Millisecond)
-				continue
-			}
+	for sv.ctx.Err() == nil && ctx.Err() == nil {
+		// Subscribe before OpenConn so a concurrent Init can't be missed.
+		changed := sv.session.Changed()
+		if changed == nil {
+			break
+		}
+		conn, err := sv.getTunnelConn(ctx)
+		if err == nil {
 			return conn, nil
 		}
+		if sv.ctx.Err() != nil || ctx.Err() != nil {
+			break
+		}
+
+		// Keep a start request pending during an attempt and its cooldown.
+		// A failed handle already signaled a change when it was detached.
+		var start chan<- struct{}
+		if errors.Is(err, ErrNoTunnelSession) {
+			start = sv.startTunnelCh
+		} else {
+			xl.Warnf("get tunnel connection error: %v", err)
+		}
+		select {
+		case <-sv.ctx.Done():
+		case <-ctx.Done():
+		case <-changed:
+		case start <- struct{}{}:
+		}
 	}
+	if err := sv.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("open tunnel timeout")
+		}
+		return nil, err
+	}
+	return nil, net.ErrClosed
 }
 
 func (sv *XTCPVisitor) getTunnelConn(ctx context.Context) (net.Conn, error) {
@@ -274,7 +304,7 @@ func (sv *XTCPVisitor) makeNatHole() {
 		return
 	}
 
-	xl.Infof("nathole prepare success, nat type: %s, behavior: %s, addresses: %v, assistedAddresses: %v",
+	xl.Debugf("nathole prepare success, nat type: %s, behavior: %s, addresses: %v, assistedAddresses: %v",
 		prepareResult.NatType, prepareResult.Behavior, prepareResult.Addrs, prepareResult.AssistedAddrs)
 
 	listenConn := prepareResult.ListenConn
@@ -300,7 +330,7 @@ func (sv *XTCPVisitor) makeNatHole() {
 		return
 	}
 
-	xl.Infof("get natHoleRespMsg, sid [%s], protocol [%s], candidate address %v, assisted address %v, detectBehavior: %+v",
+	xl.Debugf("get natHoleRespMsg, sid [%s], protocol [%s], candidate address %v, assisted address %v, detectBehavior: %+v",
 		natHoleRespMsg.Sid, natHoleRespMsg.Protocol, natHoleRespMsg.CandidateAddrs,
 		natHoleRespMsg.AssistedAddrs, natHoleRespMsg.DetectBehavior)
 
@@ -322,6 +352,10 @@ func (sv *XTCPVisitor) makeNatHole() {
 type TunnelSession interface {
 	// Init takes ownership of listenConn even on failure.
 	Init(ctx context.Context, listenConn *net.UDPConn, raddr *net.UDPAddr) error
+	// Changed returns a channel closed on the next handle change, or nil after Close.
+	Changed() <-chan struct{}
+	// IsAlive releases a disconnected tunnel without preventing a later Init.
+	IsAlive() bool
 	OpenConn(context.Context) (net.Conn, error)
 	Close()
 }
@@ -336,7 +370,25 @@ type tunnelHandle interface {
 type tunnelState struct {
 	mu      sync.RWMutex
 	current tunnelHandle
+	changed chan struct{}
 	closed  bool
+}
+
+func (s *tunnelState) Changed() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.changed == nil && !s.closed {
+		s.changed = make(chan struct{})
+	}
+	return s.changed
+}
+
+func (s *tunnelState) setCurrentLocked(h tunnelHandle) {
+	s.current = h
+	if s.changed != nil {
+		close(s.changed)
+		s.changed = nil
+	}
 }
 
 func (s *tunnelState) publish(ctx context.Context, next tunnelHandle) error {
@@ -348,7 +400,7 @@ func (s *tunnelState) publish(ctx context.Context, next tunnelHandle) error {
 	discard := next
 	if err == nil {
 		discard = s.current
-		s.current = next
+		s.setCurrentLocked(next)
 	}
 	s.mu.Unlock()
 
@@ -356,6 +408,24 @@ func (s *tunnelState) publish(ctx context.Context, next tunnelHandle) error {
 		discard.close()
 	}
 	return err
+}
+
+func (s *tunnelState) IsAlive() bool {
+	for {
+		s.mu.RLock()
+		h := s.current
+		s.mu.RUnlock()
+		if h == nil {
+			return false
+		}
+		if !h.isClosed() {
+			return true
+		}
+		if s.retire(h) {
+			return false
+		}
+		// A concurrent Init may have published a healthy replacement.
+	}
 }
 
 // Only the caller that detached a failed handle should request a rebuild.
@@ -376,23 +446,30 @@ func (s *tunnelState) OpenConn(ctx context.Context) (net.Conn, error) {
 		return conn, err
 	}
 
-	// An Init or another failed open may already have retired this handle.
+	if s.retire(h) {
+		return nil, &tunnelResetError{err}
+	}
+	return nil, err
+}
+
+// Only the caller that detaches the current handle owns its cleanup.
+func (s *tunnelState) retire(h tunnelHandle) bool {
 	s.mu.Lock()
 	if s.current != h {
 		s.mu.Unlock()
-		return nil, err
+		return false
 	}
-	s.current = nil
+	s.setCurrentLocked(nil)
 	s.mu.Unlock()
 	h.close()
-	return nil, &tunnelResetError{err}
+	return true
 }
 
 func (s *tunnelState) Close() {
 	s.mu.Lock()
 	s.closed = true
 	h := s.current
-	s.current = nil
+	s.setCurrentLocked(nil)
 	s.mu.Unlock()
 	if h != nil {
 		h.close()

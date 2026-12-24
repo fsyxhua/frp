@@ -200,7 +200,7 @@ func (pxy *BaseProxy) GetWorkConnFromPool(src, dst net.Addr) (workConn net.Conn,
 	}
 
 	if err != nil {
-		xl.Errorf("try to get work connection failed in the end")
+		xl.Warnf("try to get work connection failed in the end: %v", err)
 		return
 	}
 	return
@@ -321,7 +321,7 @@ func (pxy *BaseProxy) handleUserTCPConnection(ctx context.Context, userConn net.
 		return
 	}
 
-	xl.Tracef("handler user tcp connection, use_encryption: %t, use_compression: %t",
+	xl.Tracef("handle user tcp connection, useEncryption: %t, useCompression: %t",
 		cfg.Transport.UseEncryption, cfg.Transport.UseCompression)
 	local, err := pxy.wrapWorkConn(workConn)
 	if err != nil {
@@ -354,7 +354,7 @@ func (pxy *BaseProxy) joinUserConnection(local io.ReadWriteCloser, userConn net.
 			return 0, 0, []error{err}
 		}
 		if mixed {
-			xl.Infof("bridge mixed SUDP payload codecs, proxy [%s/%s], visitor [%s/%s]",
+			xl.Debugf("bridge mixed SUDP payload codecs, proxy [%s/%s], visitor [%s/%s]",
 				normalizeWireProtocol(pxy.wireProtocol), pxy.udpPacketCodec,
 				normalizeWireProtocol(visitorWireProtocol), visitorUDPPacketCodec)
 			return joinSUDPMessageBridge(local, userConn, pxy.wireProtocol, pxy.udpPacketCodec, visitorWireProtocol, visitorUDPPacketCodec, xl)
